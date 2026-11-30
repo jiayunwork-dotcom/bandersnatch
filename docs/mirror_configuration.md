@@ -419,6 +419,51 @@ The algorithm used to compute file hashes when [](#compare-method) is set to `ha
 :Required: no
 :Default: `sha256`
 
+### `immutable-artifact-urls`
+
+Pin every mirrored release file to the SHA-256 digest it was first published with, so a download link always refers to the same file.
+
+:Type: boolean
+:Required: no
+:Default: false
+
+When disabled (the default), Behavior is unchanged: links in generated index files mirror the upstream URL path.
+
+When enabled:
+
+- Every release file link is addressed by its SHA-256 digest and keeps the original file name as its final path segment, e.g. `web/packages/ab/cd/<sha256>/someproject-1.0.tar.gz`. The generated HTML and JSON index files point at the same file.
+- Re-publishing the same upstream URL with the same digest reuses the existing link.
+- If the same upstream URL is later served with a different digest, a new link is created. The old link, and the digest it was first published with, are kept forever - including across restarts.
+- Every link a public index page has ever listed is recorded in `<mirror directory>/immutable-artifacts.json`. Such a link is verified for the lifetime of the mirror, even after the current index no longer lists it.
+- `bandersnatch mirror` and `bandersnatch sync PROJECT` verify the SHA-256 of every release file for a project before writing its index page. If a download or verification fails, the project keeps its previous index page. A single index page is always written atomically, so a crash leaves either the complete old page or the complete new page.
+
+Enabling this option requires a fresh, empty mirror directory and the following `[mirror]` settings:
+
+```ini
+[mirror]
+directory = /srv/immutable-pypi
+storage-backend = filesystem
+simple-format = ALL
+digest_name = sha256
+release-files = true
+root_uri =
+immutable-artifact-urls = true
+```
+
+If the configuration does not meet these requirements, or if `bandersnatch delete`, `bandersnatch verify --delete` or `bandersnatch verify --json-update` is run, Bandersnatch exits with code 2 and leaves the mirror contents untouched.
+
+#### Verifying immutable links
+
+`bandersnatch verify` checks every link in the registry, including links the current index no longer lists:
+
+- A missing or corrupt file is re-fetched from the upstream URL it was published from. The replacement is accepted only if it matches the SHA-256 the link was first published with; otherwise the link is reported as failed and the unverified content is not left in place.
+- Verification continues after an unrepairable file. The command exits `1` if any published link is still missing or corrupt, and `0` otherwise.
+- `verify --dry-run` performs the same checks without writing anything and reports the same exit code.
+
+```{note}
+A repair downloads into a scratch file and only moves it into place once the digest matches. This keeps the old link intact while the repair is in flight and allows a concurrent `mirror`/`sync` to publish a new version at the same time without ever writing new content under an old link.
+```
+
 ### `keep_index_versions`
 
 Store previous versions of generated index files.

@@ -15,6 +15,14 @@ import bandersnatch.master
 import bandersnatch.mirror
 import bandersnatch.verify
 from bandersnatch.config.exceptions import ConfigError, ConfigFileNotFound
+from bandersnatch.immutable import (
+    ImmutableArtifactsConfigError,
+    ImmutableArtifactsError,
+    immutable_artifacts_enabled,
+    mirror_can_start,
+    validate_immutable_artifacts_config,
+    verify_flags_conflict,
+)
 from bandersnatch.storage import storage_backend_plugins
 
 # See if we have uvloop and use if so
@@ -151,6 +159,32 @@ def _make_parser() -> argparse.ArgumentParser:
 
 
 async def async_main(args: argparse.Namespace, config: ConfigParser) -> int:
+    if immutable_artifacts_enabled(config):
+        # Validate the configuration before any command touches the mirror and
+        # refuse commands that would rewrite or bypass published links.
+        try:
+            validate_immutable_artifacts_config(config)
+        except ImmutableArtifactsConfigError as err:
+            logger.error("%s", err)
+            return 2
+        if args.op.lower() == "delete" or (
+            args.op.lower() == "verify" and verify_flags_conflict(args)
+        ):
+            logger.error(
+                "The requested command is not supported with "
+                "immutable-artifact-urls enabled."
+            )
+            return 2
+        # mirror and sync may only run against an empty mirror (or one already
+        # started with the feature); otherwise fail before touching it.
+        if args.op.lower() in ("mirror", "sync") and not mirror_can_start(config):
+            logger.error(
+                "immutable-artifact-urls can only be enabled with an empty mirror "
+                f"directory, but {config.get('mirror', 'directory')} already "
+                "contains content."
+            )
+            return 2
+
     if args.op.lower() == "delete":
         config_values = bandersnatch.configuration.validate_config_values(config)
         async with bandersnatch.master.Master(
@@ -163,11 +197,15 @@ async def async_main(args: argparse.Namespace, config: ConfigParser) -> int:
     elif args.op.lower() == "verify":
         return await bandersnatch.verify.metadata_verify(config, args)
     elif args.op.lower() == "sync":
-        return await bandersnatch.mirror.mirror(
-            config, args.packages, not args.skip_simple_root
-        )
+        try:
+            return await bandersnatch.mirror.mirror(
+                config, args.packages, not args.skip_simple_root
+            )
+        except ImmutableArtifactsError as err:
+            logger.error("%s", err)
+            return 2
 
-    if args.force_check:
+    if getattr(args, "force_check", False):
         storage_plugin = next(iter(storage_backend_plugins()))
         status_file = (
             storage_plugin.PATH_BACKEND(config.get("mirror", "directory")) / "status"
@@ -190,7 +228,11 @@ async def async_main(args: argparse.Namespace, config: ConfigParser) -> int:
                 f"No status file to move ({status_file}) - Full sync will occur"
             )
 
-    return await bandersnatch.mirror.mirror(config)
+    try:
+        return await bandersnatch.mirror.mirror(config)
+    except ImmutableArtifactsError as err:
+        logger.error("%s", err)
+        return 2
 
 
 def main(loop: asyncio.AbstractEventLoop | None = None) -> int:

@@ -3,7 +3,7 @@ import json
 import logging
 from enum import Enum, StrEnum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 from urllib.parse import urlparse
 
 from .package import Package
@@ -98,6 +98,11 @@ class SimpleAPI:
         self.hash_index = hash_index
         self.root_uri = root_uri
         self.storage_backend = storage_backend
+        # When enabled, release file URLs are replaced by immutable,
+        # digest addressed mirror local links. ``link_url`` is set to a callable
+        # taking a release file dict and returning the URL path to use, e.g.
+        # ``/packages/ab/cd/<sha256>/<filename>``.
+        self.link_url: Callable[[dict], str] | None = None
 
     def html_enabled(self) -> bool:
         return self.format in {SimpleFormat.ALL, SimpleFormat.HTML}
@@ -161,6 +166,11 @@ class SimpleAPI:
         prefix = self.root_uri if self.root_uri else "../.."
         return prefix + parsed.path
 
+    def _release_file_url(self, release: dict) -> str:
+        if self.link_url is not None:
+            return self.link_url(release)
+        return self._file_url_to_local_url(release["url"])
+
     def generate_html_simple_page(self, package: Package) -> str:
         # Generate the header of our simple page.
         simple_page_content = (
@@ -184,7 +194,7 @@ class SimpleAPI:
         simple_page_content += "\n".join(
             [
                 '    <a href="{}#{}={}"{}>{}</a><br/>'.format(
-                    self._file_url_to_local_url(r["url"]),
+                    self._release_file_url(r),
                     digest_name,
                     r["digests"][digest_name],
                     self.gen_html_file_tags(r),
@@ -228,7 +238,7 @@ class SimpleAPI:
                     "requires-python": r.get("requires_python", ""),
                     "size": r["size"],
                     "upload-time": r.get("upload_time_iso_8601", ""),
-                    "url": self._file_url_to_local_url(r["url"]),
+                    "url": self._release_file_url(r),
                     "yanked": r.get("yanked", False),
                 }
             )

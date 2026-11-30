@@ -13,6 +13,7 @@ from typing import Any, NamedTuple
 
 from .config.diff_file_reference import eval_config_reference, has_config_reference
 from .config.exceptions import ConfigError, ConfigFileNotFound
+from .immutable import validate_immutable_artifacts_config
 from .simple import SimpleDigest, SimpleFormat, get_digest_value, get_format_value
 
 logger = logging.getLogger("bandersnatch")
@@ -38,6 +39,7 @@ class SetConfigValues(NamedTuple):
     download_mirror_no_fallback: bool
     simple_format: SimpleFormat
     api_method: str
+    immutable_artifact_urls: bool
 
 
 class Singleton(type):  # pragma: no cover
@@ -219,6 +221,12 @@ def validate_config_values(  # noqa: C901
 
     cleanup = config.getboolean("mirror", "cleanup", fallback=False)
 
+    immutable_artifact_urls = config.getboolean(
+        "mirror", "immutable-artifact-urls", fallback=False
+    )
+    if immutable_artifact_urls:
+        validate_immutable_artifacts_config(config)
+
     api_method = config.get("mirror", "api-method", fallback="xmlrpc")
     if api_method not in ("xmlrpc", "simple"):
         raise ValueError(
@@ -241,4 +249,5 @@ def validate_config_values(  # noqa: C901
         download_mirror_no_fallback,
         simple_format,
         api_method,
+        immutable_artifact_urls,
     )

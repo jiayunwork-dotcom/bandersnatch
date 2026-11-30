@@ -2,6 +2,16 @@
 
 ## New Features
 
+- Add `immutable-artifact-urls` mirror option (default `false`). When enabled,
+  release file links are pinned to the SHA-256 digest they were first published
+  with and every published link is retained forever in
+  `immutable-artifacts.json`. `mirror`/`sync` verify a project's files before
+  publishing its index, and `verify` checks every link ever published, repairing
+  missing or corrupt files only from the digest first published for that link.
+  Requires an empty mirror directory, `storage-backend = filesystem`,
+  `simple-format = ALL`, `digest_name = sha256`, `release-files = true` and an
+  empty `root_uri`. Incompatible configurations or `delete`, `verify --delete`
+  and `verify --json-update` exit with code 2 without touching the mirror.
 - Declare support for python 3.14 `PR #2079`
   - Move Docker to 3.14 too `PR #2080`
 

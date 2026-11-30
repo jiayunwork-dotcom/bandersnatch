@@ -70,6 +70,7 @@ class TestBandersnatchConf(TestCase):
                 "download-mirror-no-fallback",
                 "global-timeout",
                 "hash-index",
+                "immutable-artifact-urls",
                 "json",
                 "keep-index-versions",
                 "log-config",
@@ -149,6 +150,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "xmlrpc",
+            False,
         )
         no_options_configparser = BandersnatchConfig(load_defaults=True)
         self.assertEqual(
@@ -170,6 +172,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "xmlrpc",
+            False,
         )
         release_files_false_configparser = BandersnatchConfig(load_defaults=True)
         release_files_false_configparser["mirror"].update({"release-files": "false"})
@@ -194,6 +197,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "xmlrpc",
+            False,
         )
         release_files_false_configparser = BandersnatchConfig(load_defaults=True)
         release_files_false_configparser["mirror"].update(
@@ -221,6 +225,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "simple",
+            False,
         )
         simple_api_config = BandersnatchConfig(load_defaults=True)
         simple_api_config["mirror"].update({"api-method": "simple"})
@@ -242,6 +247,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "xmlrpc",
+            False,
         )
         xmlrpc_api_config = BandersnatchConfig(load_defaults=True)
         xmlrpc_api_config["mirror"].update({"api-method": "xmlrpc"})

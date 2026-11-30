@@ -18,6 +18,14 @@ from . import utils
 from .configuration import validate_config_values
 from .errors import PackageNotFound
 from .filter import LoadedFilters
+from .immutable import (
+    ArtifactLink,
+    ImmutableArtifactRegistry,
+    ImmutableArtifactsError,
+    href_for_relative_path,
+    link_relative_path,
+    mirror_can_start,
+)
 from .master import Master
 from .package import Package
 from .simple import SimpleAPI, SimpleFormat, SimpleFormats
@@ -198,6 +206,7 @@ class BandersnatchMirror(Mirror):
         download_mirror: str | None = None,
         download_mirror_no_fallback: bool | None = False,
         simple_format: SimpleFormat | str = "ALL",
+        immutable_artifact_urls: bool = False,
     ) -> None:
         super().__init__(master=master, workers=workers)
         self.cleanup = cleanup
@@ -239,6 +248,11 @@ class BandersnatchMirror(Mirror):
         self.diff_file_list = diff_file_list or []
         if self.workers > 10:
             raise ValueError("Downloading with more than 10 workers is not allowed.")
+        # Immutable, digest addressed artifact links. When enabled every release
+        # file link is pinned to the digest it was first published with and the
+        # registry remembers every link ever published.
+        self.immutable_artifact_urls = immutable_artifact_urls
+        self.immutable_registry: ImmutableArtifactRegistry | None = None
         # Use self. variables to pass as some defaults are defined ...
         self.simple_api = SimpleAPI(
             self.storage_backend,
@@ -248,8 +262,27 @@ class BandersnatchMirror(Mirror):
             hash_index,
             self.root_uri,
         )
+        if self.immutable_artifact_urls:
+            self._setup_immutable_artifacts()
         self._bootstrap(flock_timeout)
         self._finish_lock = RLock()
+
+    def _setup_immutable_artifacts(self) -> None:
+        assert self.immutable_artifact_urls
+        self.immutable_registry = ImmutableArtifactRegistry(
+            self.storage_backend, self.homedir
+        )
+        self.simple_api.link_url = self._immutable_link_url
+
+    def _immutable_link_url(self, release_file: dict) -> str:
+        assert self.immutable_registry is not None
+        sha256 = release_file["digests"]["sha256"]
+        filename = release_file["filename"]
+        link = self.immutable_registry.find(release_file["url"], sha256)
+        if link is None:
+            relative_path = link_relative_path(sha256, filename)
+            return href_for_relative_path(relative_path)
+        return link.href
 
     @property
     def webdir(self) -> Path:
@@ -333,6 +366,15 @@ class BandersnatchMirror(Mirror):
 
         if self.release_files_save:
             await self.sync_release_files(package)
+
+        if self.immutable_artifact_urls:
+            # Record every link before the index page that lists it is written,
+            # so a link is never publicly visible without being registered.
+            await loop.run_in_executor(
+                self.storage_backend.executor,
+                self.record_published_links,
+                package,
+            )
 
         await loop.run_in_executor(
             self.storage_backend.executor, self.sync_simple_pages, package
@@ -655,6 +697,11 @@ class BandersnatchMirror(Mirror):
         deferred_exception = None
         for release_file in package.release_files:
             release_path, download_urls = self.populate_download_urls(release_file)
+            if self.immutable_artifact_urls:
+                link = self.artifact_link(release_file, package.name)
+                urlpath = link.href
+            else:
+                urlpath = release_path
             for cnt, url in enumerate(download_urls):
                 try:
                     downloaded_file = await self.download_file(
@@ -664,7 +711,7 @@ class BandersnatchMirror(Mirror):
                             release_file["upload_time_iso_8601"].replace("Z", "+00:00")
                         ),
                         release_file["digests"]["sha256"],
-                        urlpath=release_path,
+                        urlpath=urlpath,
                     )
                     if downloaded_file:
                         downloaded_files.add(
@@ -690,7 +737,106 @@ class BandersnatchMirror(Mirror):
         if deferred_exception:
             raise deferred_exception  # raise the exception after trying all files
 
+        if self.immutable_artifact_urls:
+            # Never publish an index page that references unverified content:
+            # explicitly re-hash every file for this project. With the "stat"
+            # compare method existing files may otherwise be trusted without
+            # checking their digest.
+            await self._verify_immutable_release_files(package)
+
         self.altered_packages[package.name] = downloaded_files
+
+    async def _verify_immutable_release_files(self, package: Package) -> None:
+        assert self.immutable_registry is not None
+        loop = asyncio.get_running_loop()
+        executor = self.storage_backend.executor
+        for release_file in package.release_files:
+            link = self.artifact_link(release_file, package.name)
+            path = self.homedir / link.relative_path
+            if await self._file_matches_digest(path, link.sha256, loop):
+                continue
+            # Drop the bad file and try once more from the upstream URL before
+            # giving up; the project keeps its previous index page on failure.
+            logger.warning(
+                f"Local artifact {path} does not match sha256 {link.sha256}; "
+                + "re-downloading before publishing the index page."
+            )
+            if await loop.run_in_executor(executor, self.storage_backend.exists, path):
+                await loop.run_in_executor(executor, path.unlink)
+            _, download_urls = self.populate_download_urls(release_file)
+            last_error: Exception | None = None
+            for url in download_urls:
+                try:
+                    await self.download_file(
+                        url,
+                        release_file["size"],
+                        datetime.datetime.fromisoformat(
+                            release_file["upload_time_iso_8601"].replace("Z", "+00:00")
+                        ),
+                        link.sha256,
+                        urlpath=link.href,
+                    )
+                except Exception as err:
+                    last_error = err
+                    continue
+                if await self._file_matches_digest(path, link.sha256, loop):
+                    last_error = None
+                    break
+                last_error = ValueError(
+                    f"Artifact {link.href} does not match sha256 {link.sha256}."
+                )
+            if not await self._file_matches_digest(path, link.sha256, loop):
+                raise last_error or ValueError(
+                    f"Artifact {link.href} does not match sha256 {link.sha256}."
+                )
+
+    async def _file_matches_digest(
+        self, path: Path, sha256: str, loop: asyncio.AbstractEventLoop
+    ) -> bool:
+        if not await loop.run_in_executor(self.storage_backend.executor, path.exists):
+            return False
+        try:
+            digest = await loop.run_in_executor(
+                self.storage_backend.executor,
+                self.storage_backend.get_hash,
+                str(path),
+            )
+        except OSError:
+            return False
+        return digest == sha256
+
+    def artifact_link(self, release_file: dict, project: str = "") -> ArtifactLink:
+        """Return the immutable link for a release file.
+
+        The same upstream URL and digest always resolve to the same link. A new
+        digest for an already seen URL gets a new digest addressed link, while
+        the previous link (and its digest) stay in the registry forever.
+        """
+        assert self.immutable_registry is not None
+        url = release_file["url"]
+        sha256 = release_file["digests"]["sha256"]
+        filename = release_file["filename"]
+        return self.immutable_registry.get_or_create(url, sha256, filename, project)
+
+    def record_published_links(self, package: Package) -> None:
+        """Persist every link a project has published before writing an index.
+
+        Recording links first guarantees that once a public Simple API page
+        lists a link, a later ``verify`` will always check it - even if the
+        process is interrupted between persisting and writing the page, and
+        even if the link is removed from a future index.
+
+        This is called with the release files that survive filtering, i.e. the
+        exact set a public Simple API page is about to list, and is persisted
+        before that page is written.
+        """
+        if self.immutable_registry is None:
+            return
+        entries = [
+            self.artifact_link(release_file, package.name)
+            for release_file in package.release_files
+        ]
+        self.immutable_registry.commit(entries)
 
     def sync_simple_pages(self, package: Package) -> None:
         logger.info(
@@ -952,6 +1098,12 @@ async def mirror(
     sync_simple_index: bool = True,
 ) -> int:
     config_values = validate_config_values(config)
+    if config_values.immutable_artifact_urls and not mirror_can_start(config):
+        raise ImmutableArtifactsError(
+            "immutable-artifact-urls can only be enabled with an empty mirror "
+            f"directory, but {config.get('mirror', 'directory')} already contains "
+            "content that was not mirrored with this feature enabled."
+        )
 
     storage_plugin = next(
         iter(
@@ -1008,6 +1160,7 @@ async def mirror(
             download_mirror=config_values.download_mirror,
             download_mirror_no_fallback=config_values.download_mirror_no_fallback,
             simple_format=config_values.simple_format,
+            immutable_artifact_urls=config_values.immutable_artifact_urls,
         )
         changed_packages = await mirror.synchronize(
             specific_packages, sync_simple_index=sync_simple_index
