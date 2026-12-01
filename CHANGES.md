@@ -2,6 +2,20 @@
 
 ## New Features
 
+- Add `monotonic-project-metadata` mirror option (default `false`). When
+  enabled, the mirror keeps a persistent per-project watermark of the upstream
+  metadata `last_serial` it last published in `project-metadata.json`, so an
+  older metadata document served late by a cache can never replace a newer
+  published one. All public metadata of a project (Simple HTML and JSON pages
+  plus the `web/json` and `web/pypi` project JSON) is switched to a new
+  generation together, only after the release files were verified, and
+  concurrent syncs re-compare watermarks at the publish point. A missing or
+  invalid serial, a serial below the published watermark, or the same serial
+  with different content rejects the project and exits with code 1.
+  `bandersnatch verify --check-project-serials` checks every published
+  generation read-only and without contacting PyPI. Requires an empty mirror
+  directory, `immutable-artifact-urls = true`, `json = true` and
+  `keep_index_versions = 0`; incompatible configurations exit with code 2.
 - Add `immutable-artifact-urls` mirror option (default `false`). When enabled,
   release file links are pinned to the SHA-256 digest they were first published
   with and every published link is retained forever in

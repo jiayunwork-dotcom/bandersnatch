@@ -6,7 +6,7 @@ import logging
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from json import dump
+from json import dump, dumps
 from pathlib import Path, WindowsPath
 from threading import RLock
 from typing import Any, TypeVar
@@ -27,6 +27,16 @@ from .immutable import (
     mirror_can_start,
 )
 from .master import Master
+from .monotonic import (
+    InvalidProjectSerial,
+    MonotonicError,
+    ProjectMetadataLedger,
+    ProjectRecord,
+    canonical_metadata_digest,
+    content_sha256,
+    monotonic_can_start,
+    project_serial,
+)
 from .package import Package
 from .simple import SimpleAPI, SimpleFormat, SimpleFormats
 from .storage import Storage, storage_backend_plugins
@@ -207,6 +217,7 @@ class BandersnatchMirror(Mirror):
         download_mirror_no_fallback: bool | None = False,
         simple_format: SimpleFormat | str = "ALL",
         immutable_artifact_urls: bool = False,
+        monotonic_project_metadata: bool = False,
     ) -> None:
         super().__init__(master=master, workers=workers)
         self.cleanup = cleanup
@@ -253,6 +264,24 @@ class BandersnatchMirror(Mirror):
         # registry remembers every link ever published.
         self.immutable_artifact_urls = immutable_artifact_urls
         self.immutable_registry: ImmutableArtifactRegistry | None = None
+        # Monotonic project metadata. When enabled a per-project watermark of
+        # the last published upstream metadata serial is kept and all public
+        # metadata of a project is switched to a new generation together.
+        self.monotonic_project_metadata = monotonic_project_metadata
+        self.metadata_ledger: ProjectMetadataLedger | None = None
+        # (project name, reason) pairs rejected by the monotonic watermark
+        # checks; reported to the user and reflected in the exit code.
+        self.monotonic_rejections: list[tuple[str, str]] = []
+        if self.monotonic_project_metadata and not self.immutable_artifact_urls:
+            raise ValueError(
+                "monotonic_project_metadata requires immutable_artifact_urls"
+            )
+        if self.monotonic_project_metadata and not self.json_save:
+            raise ValueError("monotonic_project_metadata requires json_save")
+        if self.monotonic_project_metadata and self.keep_index_versions != 0:
+            raise ValueError(
+                "monotonic_project_metadata requires keep_index_versions = 0"
+            )
         # Use self. variables to pass as some defaults are defined ...
         self.simple_api = SimpleAPI(
             self.storage_backend,
@@ -264,6 +293,10 @@ class BandersnatchMirror(Mirror):
         )
         if self.immutable_artifact_urls:
             self._setup_immutable_artifacts()
+        if self.monotonic_project_metadata:
+            self.metadata_ledger = ProjectMetadataLedger(
+                self.storage_backend, self.homedir
+            )
         self._bootstrap(flock_timeout)
         self._finish_lock = RLock()
 
@@ -344,6 +377,9 @@ class BandersnatchMirror(Mirror):
 
     async def process_package(self, package: Package) -> None:
         loop = asyncio.get_running_loop()
+        if self.monotonic_project_metadata:
+            await self._process_package_monotonic(package)
+            return None
         # Don't save anything if our metadata filters all fail.
         if not package.filter_metadata(self.filters.filter_metadata_plugins()):
             return None
@@ -388,6 +424,163 @@ class BandersnatchMirror(Mirror):
 
         # Cleanup old legacy non PEP 503 Directories created for the Simple API
         await self.cleanup_non_pep_503_paths(package)
+
+    def _reject_monotonic(self, name: str, reason: str) -> None:
+        """Record a project rejected by the monotonic metadata watermarks.
+
+        Rejected projects keep their previously published generation, stay on
+        the todo list for a later retry and are reported with the project name
+        and reason; the command exits 1 when any rejection occurred.
+        """
+        logger.error(f"Rejecting {name}: {reason}")
+        self.monotonic_rejections.append((name, reason))
+        self.errors = True
+
+    async def _process_package_monotonic(self, package: Package) -> None:
+        """Sync one project under the monotonic project metadata watermarks.
+
+        The serial and content of the pre-filter upstream metadata decide
+        whether the project may be published.  Public metadata is only
+        switched once the release files have been downloaded and verified, and
+        the watermark only advances when the whole new generation is in place.
+        """
+        assert self.metadata_ledger is not None
+        loop = asyncio.get_running_loop()
+        executor = self.storage_backend.executor
+        name = package.name
+        metadata = package.metadata
+
+        try:
+            serial = project_serial(metadata)
+        except InvalidProjectSerial as err:
+            self._reject_monotonic(name, str(err))
+            return
+        metadata_digest = canonical_metadata_digest(metadata)
+
+        ledger = self.metadata_ledger
+        if ledger.is_unchanged(name, serial, metadata_digest):
+            # Same serial and same content: already published, leave the
+            # original files untouched.
+            logger.info(
+                f"{name} metadata at serial {serial} is already "
+                "published; not rewriting any files"
+            )
+            await loop.run_in_executor(
+                executor, self.record_finished_package, package.raw_name
+            )
+            await self.cleanup_non_pep_503_paths(package)
+            return
+        rejection = ledger.check(name, serial, metadata_digest)
+        if rejection is not None:
+            self._reject_monotonic(name, rejection)
+            return
+
+        # Don't save anything if our metadata filters all fail.
+        if not package.filter_metadata(self.filters.filter_metadata_plugins()):
+            return None
+
+        # Serialize the project JSON before the release filters mutate the
+        # metadata; the published JSON is the pre-filter upstream document.
+        json_content = dumps(metadata, indent=4, sort_keys=True)
+
+        package.filter_all_releases_files(self.filters.filter_release_file_plugins())
+        package.filter_all_releases(self.filters.filter_release_plugins())
+
+        if self.release_files_save:
+            await self.sync_release_files(package)
+
+        # Record every link before the index page that lists it is written,
+        # so a link is never publicly visible without being registered.
+        await loop.run_in_executor(
+            executor,
+            self.record_published_links,
+            package,
+        )
+
+        simple_pages_content = self.simple_api.generate_simple_pages(package)
+
+        rejection = await loop.run_in_executor(
+            executor,
+            self._publish_monotonic_generation,
+            package,
+            serial,
+            metadata_digest,
+            json_content,
+            simple_pages_content,
+        )
+        if rejection is not None:
+            self._reject_monotonic(name, rejection)
+            return
+
+        # XMLRPC PyPI Endpoint stores raw_name so we need to provide it
+        await loop.run_in_executor(
+            executor, self.record_finished_package, package.raw_name
+        )
+        # Cleanup old legacy non PEP 503 Directories created for the Simple API
+        await self.cleanup_non_pep_503_paths(package)
+
+    def _publish_monotonic_generation(
+        self,
+        package: Package,
+        serial: int,
+        metadata_digest: str,
+        json_content: str,
+        simple_pages_content: SimpleFormats,
+    ) -> str | None:
+        """Switch all public metadata of a project to the new generation.
+
+        Runs inside the mirror wide publish lock: the ledger is re-read, the
+        watermark is compared again (so a slow request can never overwrite a
+        higher serial another sync published meanwhile), every public file is
+        written atomically and only then is the new generation recorded.
+        Readers therefore see either the complete previous generation or the
+        complete new one.  Returns a rejection reason or ``None`` on success.
+        """
+        assert self.metadata_ledger is not None
+        ledger = self.metadata_ledger
+        name = package.name
+        with ledger.publish_lock():
+            ledger.reload()
+            if ledger.is_unchanged(name, serial, metadata_digest):
+                # A concurrent sync already published this exact generation.
+                return None
+            rejection = ledger.check(name, serial, metadata_digest)
+            if rejection is not None:
+                return rejection
+
+            files: dict[str, str] = {}
+
+            def record_write(path: Path, content: str) -> None:
+                with self.storage_backend.rewrite(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                self.diff_file_list.append(path)
+                files[path.relative_to(self.homedir).as_posix()] = content_sha256(
+                    content
+                )
+
+            simple_dir = self.simple_directory(package)
+            if not simple_dir.exists():
+                simple_dir.mkdir(parents=True)
+            if simple_pages_content.html:
+                for page_name in ("index.html", "index.v1_html"):
+                    record_write(simple_dir / page_name, simple_pages_content.html)
+            if simple_pages_content.json:
+                record_write(simple_dir / "index.v1_json", simple_pages_content.json)
+
+            record_write(self.json_file(name), json_content)
+            pypi_json = self.json_pypi_symlink(name)
+            pypi_json.parent.mkdir(exist_ok=True)
+            record_write(pypi_json, json_content)
+
+            ledger.publish(
+                name,
+                ProjectRecord(
+                    serial=serial,
+                    metadata_sha256=metadata_digest,
+                    files=files,
+                ),
+            )
+        return None
 
     def finalize_sync(self, sync_index_page: bool = True) -> None:
         if sync_index_page:
@@ -1104,6 +1297,12 @@ async def mirror(
             f"directory, but {config.get('mirror', 'directory')} already contains "
             "content that was not mirrored with this feature enabled."
         )
+    if config_values.monotonic_project_metadata and not monotonic_can_start(config):
+        raise MonotonicError(
+            "monotonic-project-metadata can only be enabled with an empty mirror "
+            f"directory, but {config.get('mirror', 'directory')} already contains "
+            "content that was not mirrored with this feature enabled."
+        )
 
     storage_plugin = next(
         iter(
@@ -1161,10 +1360,16 @@ async def mirror(
             download_mirror_no_fallback=config_values.download_mirror_no_fallback,
             simple_format=config_values.simple_format,
             immutable_artifact_urls=config_values.immutable_artifact_urls,
+            monotonic_project_metadata=config_values.monotonic_project_metadata,
         )
         changed_packages = await mirror.synchronize(
             specific_packages, sync_simple_index=sync_simple_index
         )
+
+    if mirror.monotonic_rejections:
+        for rejected_name, rejection_reason in mirror.monotonic_rejections:
+            logger.error(f"Rejected {rejected_name}: {rejection_reason}")
+            print(f"{rejected_name}: {rejection_reason}", file=sys.stderr)
 
     logger.info(f"{len(changed_packages)} packages had changes")
     for package_name, changes in changed_packages.items():
@@ -1183,4 +1388,6 @@ async def mirror(
             storage_plugin.executor, diff_full_path.write_text, diff_text
         )
 
+    if mirror.monotonic_rejections:
+        return 1
     return 0

@@ -27,6 +27,17 @@ from .immutable import (
     verify_flags_conflict,
 )
 from .master import Master
+from .monotonic import (
+    InvalidProjectSerial,
+    MonotonicConfigError,
+    MonotonicError,
+    ProjectMetadataLedger,
+    canonical_metadata_digest,
+    monotonic_project_metadata_enabled,
+    project_serial,
+    public_project_names,
+    validate_monotonic_config,
+)
 from .package import Package
 from .storage import storage_backend_plugins
 from .utils import convert_url_to_path, find_all_files, hash, unlink_parent_dir
@@ -248,6 +259,9 @@ async def verify_producer(
 async def metadata_verify(config: ConfigParser, args: Namespace) -> int:
     """Crawl all saved JSON metadata or online to check we have all packages
     if delete - generate a diff of unowned files"""
+    if getattr(args, "check_project_serials", False):
+        return await project_serials_verify(config, args)
+
     if immutable_artifacts_enabled(config):
         return await immutable_metadata_verify(config, args)
 
@@ -535,4 +549,176 @@ async def immutable_metadata_verify(config: ConfigParser, args: Namespace) -> in
             logger.error(f"  {link.href} (sha256 {link.sha256})")
         return 1
     logger.info("All published immutable artifact links verified")
+    return 0
+
+
+def _project_generation_problems(
+    ledger: ProjectMetadataLedger, mirror_base_path: Path, name: str
+) -> list[str]:
+    """Check one project's public metadata against its recorded generation.
+
+    Every public file of the generation must exist with the recorded content,
+    and the published project JSON must carry the recorded watermark serial
+    and metadata.  Returns a list of human readable problems.
+    """
+    record = ledger.published(name)
+    if record is None:
+        return []
+
+    problems: list[str] = []
+    if not record.files:
+        problems.append("publish record lists no public metadata files")
+
+    for relative_path, expected_sha256 in record.files.items():
+        path = mirror_base_path / relative_path
+        if not path.is_file():
+            problems.append(f"published file {relative_path} is missing")
+            continue
+        try:
+            actual_sha256 = hash(path)
+        except OSError as err:
+            problems.append(f"published file {relative_path} is unreadable: {err}")
+            continue
+        if actual_sha256 != expected_sha256:
+            problems.append(f"{relative_path} does not match the published generation")
+
+    # Cross-check the watermark against the published project JSON metadata.
+    json_path = mirror_base_path / "web" / "json" / name
+    if json_path.is_file():
+        try:
+            metadata = json.loads(json_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as err:
+            problems.append(f"published JSON metadata is unreadable: {err}")
+        else:
+            try:
+                serial = project_serial(metadata)
+            except InvalidProjectSerial as err:
+                problems.append(f"published JSON metadata serial is invalid: {err}")
+            else:
+                if serial != record.serial:
+                    problems.append(
+                        f"published JSON metadata serial {serial} does not match "
+                        f"the recorded watermark serial {record.serial}"
+                    )
+            if canonical_metadata_digest(metadata) != record.metadata_sha256:
+                problems.append(
+                    "published JSON metadata does not match the recorded "
+                    "metadata digest"
+                )
+    return problems
+
+
+def _check_project_generation(
+    ledger: ProjectMetadataLedger, mirror_base_path: Path, name: str
+) -> list[str]:
+    """Check one project, serialized against concurrent generation switches.
+
+    Takes the same publish lock a sync takes to switch a generation, so a
+    normal switch is never observed half way and cannot be mistaken for
+    corruption.  If the lock cannot be taken the check still runs, re-reading
+    the ledger once on a mismatch to tolerate a switch in flight.
+    """
+    with ledger.try_publish_lock() as acquired:
+        if not acquired:
+            logger.warning(
+                f"Could not take the publish lock while checking {name}; "
+                "checking without it"
+            )
+        ledger.reload()
+        problems = _project_generation_problems(ledger, mirror_base_path, name)
+        if problems and not acquired:
+            # The generation may have been switched while reading; re-read the
+            # ledger once and check again before reporting corruption.
+            ledger.reload()
+            problems = _project_generation_problems(ledger, mirror_base_path, name)
+        return problems
+
+
+def _project_has_publish_record(ledger: ProjectMetadataLedger, name: str) -> bool:
+    """Re-read the ledger under the publish lock and look up ``name``."""
+    with ledger.try_publish_lock() as acquired:
+        if not acquired:
+            logger.warning(
+                f"Could not take the publish lock while checking {name}; "
+                "checking without it"
+            )
+        ledger.reload()
+        return ledger.published(name) is not None
+
+
+async def project_serials_verify(config: ConfigParser, args: Namespace) -> int:
+    """Verify per-project watermarks and public metadata against the ledger.
+
+    Read-only and never contacts the upstream: for every project the check
+    compares the recorded watermark and every public metadata file of the same
+    published generation with what is on disk, and makes sure no project has
+    public metadata without a publish record.  Prints the project name for
+    every inconsistency and exits 1; exits 0 when everything is consistent.
+    """
+    if not monotonic_project_metadata_enabled(config):
+        logger.error(
+            "verify --check-project-serials requires monotonic-project-metadata "
+            "to be enabled in the [mirror] section."
+        )
+        return 2
+    if args.delete or args.dry_run or args.json_update:
+        logger.error(
+            "verify --check-project-serials cannot be combined with other "
+            "verify options."
+        )
+        return 2
+    try:
+        validate_monotonic_config(config)
+    except MonotonicConfigError as err:
+        logger.error("%s", err)
+        return 2
+
+    storage_backend = next(
+        iter(
+            storage_backend_plugins(
+                config=config,
+                clear_cache=True,
+                backend=config.get("mirror", "storage-backend"),
+            )
+        )
+    )
+    mirror_base_path = storage_backend.PATH_BACKEND(config.get("mirror", "directory"))
+    hash_index = config.getboolean("mirror", "hash-index", fallback=False)
+
+    try:
+        ledger = ProjectMetadataLedger(storage_backend, mirror_base_path)
+    except MonotonicError as err:
+        # A corrupt ledger means the publish record itself is damaged.
+        logger.error("%s", err)
+        return 1
+
+    failures: list[tuple[str, list[str]]] = []
+
+    # Every recorded generation must be complete and intact on disk.
+    for name in sorted(ledger.projects()):
+        problems = _check_project_generation(ledger, mirror_base_path, name)
+        if problems:
+            failures.append((name, problems))
+
+    # Every project with public metadata must have a publish record.
+    public_names = public_project_names(mirror_base_path / "web", hash_index)
+    for name in sorted(public_names - set(ledger.projects())):
+        if _project_has_publish_record(ledger, name):
+            # Published while this check was running: check its files too.
+            problems = _check_project_generation(ledger, mirror_base_path, name)
+            if problems:
+                failures.append((name, problems))
+        else:
+            failures.append((name, ["public metadata exists without a publish record"]))
+
+    for name, problems in failures:
+        for problem in problems:
+            logger.error(f"{name}: {problem}")
+            # Look sys.stderr up dynamically so test capture sees the output.
+            print(f"{name}: {problem}", file=sys.stderr)
+
+    if failures:
+        logger.error(f"{len(failures)} project(s) have inconsistent published metadata")
+        return 1
+    logger.info("All published project metadata generations verified")
     return 0

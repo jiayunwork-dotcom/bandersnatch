@@ -75,6 +75,7 @@ class TestBandersnatchConf(TestCase):
                 "keep-index-versions",
                 "log-config",
                 "master",
+                "monotonic-project-metadata",
                 "proxy",
                 "release-files",
                 "root_uri",
@@ -151,6 +152,7 @@ class TestBandersnatchConf(TestCase):
             SimpleFormat.ALL,
             "xmlrpc",
             False,
+            False,
         )
         no_options_configparser = BandersnatchConfig(load_defaults=True)
         self.assertEqual(
@@ -172,6 +174,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "xmlrpc",
+            False,
             False,
         )
         release_files_false_configparser = BandersnatchConfig(load_defaults=True)
@@ -197,6 +200,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "xmlrpc",
+            False,
             False,
         )
         release_files_false_configparser = BandersnatchConfig(load_defaults=True)
@@ -226,6 +230,7 @@ class TestBandersnatchConf(TestCase):
             SimpleFormat.ALL,
             "simple",
             False,
+            False,
         )
         simple_api_config = BandersnatchConfig(load_defaults=True)
         simple_api_config["mirror"].update({"api-method": "simple"})
@@ -247,6 +252,7 @@ class TestBandersnatchConf(TestCase):
             False,
             SimpleFormat.ALL,
             "xmlrpc",
+            False,
             False,
         )
         xmlrpc_api_config = BandersnatchConfig(load_defaults=True)

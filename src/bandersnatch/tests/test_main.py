@@ -103,6 +103,7 @@ def test_main_reads_config_values(mirror_mock: mock.MagicMock, tmpdir: Path) -> 
         "download_mirror_no_fallback": False,
         "simple_format": SimpleFormat.ALL,
         "immutable_artifact_urls": False,
+        "monotonic_project_metadata": False,
     } == kwargs
 
 

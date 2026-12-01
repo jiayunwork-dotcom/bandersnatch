@@ -23,6 +23,13 @@ from bandersnatch.immutable import (
     validate_immutable_artifacts_config,
     verify_flags_conflict,
 )
+from bandersnatch.monotonic import (
+    MonotonicConfigError,
+    MonotonicError,
+    monotonic_can_start,
+    monotonic_project_metadata_enabled,
+    validate_monotonic_config,
+)
 from bandersnatch.storage import storage_backend_plugins
 
 # See if we have uvloop and use if so
@@ -100,6 +107,17 @@ def _verify_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Enable updating JSON from PyPI",
     )
     v.add_argument(
+        "--check-project-serials",
+        action="store_true",
+        default=False,
+        help=(
+            "Check per-project metadata serials and all public project metadata "
+            "against the monotonic-project-metadata ledger. Read-only and does "
+            "not contact PyPI. Requires monotonic-project-metadata = true and "
+            "cannot be combined with other verify options."
+        ),
+    )
+    v.add_argument(
         "--workers",
         type=int,
         default=0,
@@ -158,32 +176,75 @@ def _make_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_immutable_artifacts_gate(
+    args: argparse.Namespace, config: ConfigParser
+) -> int:
+    """Validate the immutable-artifact-urls configuration and command gates.
+
+    Returns 0 when the command may proceed, 2 when it must be refused before
+    the mirror is touched.
+    """
+    if not immutable_artifacts_enabled(config):
+        return 0
+    # Validate the configuration before any command touches the mirror and
+    # refuse commands that would rewrite or bypass published links.
+    try:
+        validate_immutable_artifacts_config(config)
+    except ImmutableArtifactsConfigError as err:
+        logger.error("%s", err)
+        return 2
+    if args.op.lower() == "delete" or (
+        args.op.lower() == "verify" and verify_flags_conflict(args)
+    ):
+        logger.error(
+            "The requested command is not supported with "
+            "immutable-artifact-urls enabled."
+        )
+        return 2
+    # mirror and sync may only run against an empty mirror (or one already
+    # started with the feature); otherwise fail before touching it.
+    if args.op.lower() in ("mirror", "sync") and not mirror_can_start(config):
+        logger.error(
+            "immutable-artifact-urls can only be enabled with an empty mirror "
+            f"directory, but {config.get('mirror', 'directory')} already "
+            "contains content."
+        )
+        return 2
+    return 0
+
+
+def _check_monotonic_gate(args: argparse.Namespace, config: ConfigParser) -> int:
+    """Validate the monotonic-project-metadata configuration and command gates.
+
+    Returns 0 when the command may proceed, 2 when it must be refused before
+    the mirror is touched.
+    """
+    if not monotonic_project_metadata_enabled(config):
+        return 0
+    # Validate the monotonic project metadata configuration before any
+    # command touches the mirror.
+    try:
+        validate_monotonic_config(config)
+    except MonotonicConfigError as err:
+        logger.error("%s", err)
+        return 2
+    # mirror and sync may only run against an empty mirror (or one already
+    # started with the feature); otherwise fail before touching it.
+    if args.op.lower() in ("mirror", "sync") and not monotonic_can_start(config):
+        logger.error(
+            "monotonic-project-metadata can only be enabled with an empty "
+            f"mirror directory, but {config.get('mirror', 'directory')} "
+            "already contains content."
+        )
+        return 2
+    return 0
+
+
 async def async_main(args: argparse.Namespace, config: ConfigParser) -> int:
-    if immutable_artifacts_enabled(config):
-        # Validate the configuration before any command touches the mirror and
-        # refuse commands that would rewrite or bypass published links.
-        try:
-            validate_immutable_artifacts_config(config)
-        except ImmutableArtifactsConfigError as err:
-            logger.error("%s", err)
-            return 2
-        if args.op.lower() == "delete" or (
-            args.op.lower() == "verify" and verify_flags_conflict(args)
-        ):
-            logger.error(
-                "The requested command is not supported with "
-                "immutable-artifact-urls enabled."
-            )
-            return 2
-        # mirror and sync may only run against an empty mirror (or one already
-        # started with the feature); otherwise fail before touching it.
-        if args.op.lower() in ("mirror", "sync") and not mirror_can_start(config):
-            logger.error(
-                "immutable-artifact-urls can only be enabled with an empty mirror "
-                f"directory, but {config.get('mirror', 'directory')} already "
-                "contains content."
-            )
-            return 2
+    if gate_result := _check_immutable_artifacts_gate(args, config):
+        return gate_result
+    if gate_result := _check_monotonic_gate(args, config):
+        return gate_result
 
     if args.op.lower() == "delete":
         config_values = bandersnatch.configuration.validate_config_values(config)
@@ -201,7 +262,7 @@ async def async_main(args: argparse.Namespace, config: ConfigParser) -> int:
             return await bandersnatch.mirror.mirror(
                 config, args.packages, not args.skip_simple_root
             )
-        except ImmutableArtifactsError as err:
+        except (ImmutableArtifactsError, MonotonicError) as err:
             logger.error("%s", err)
             return 2
 
@@ -230,7 +291,7 @@ async def async_main(args: argparse.Namespace, config: ConfigParser) -> int:
 
     try:
         return await bandersnatch.mirror.mirror(config)
-    except ImmutableArtifactsError as err:
+    except (ImmutableArtifactsError, MonotonicError) as err:
         logger.error("%s", err)
         return 2
 

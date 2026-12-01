@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 from .config.diff_file_reference import eval_config_reference, has_config_reference
 from .config.exceptions import ConfigError, ConfigFileNotFound
 from .immutable import validate_immutable_artifacts_config
+from .monotonic import validate_monotonic_config
 from .simple import SimpleDigest, SimpleFormat, get_digest_value, get_format_value
 
 logger = logging.getLogger("bandersnatch")
@@ -40,6 +41,7 @@ class SetConfigValues(NamedTuple):
     simple_format: SimpleFormat
     api_method: str
     immutable_artifact_urls: bool
+    monotonic_project_metadata: bool
 
 
 class Singleton(type):  # pragma: no cover
@@ -224,7 +226,13 @@ def validate_config_values(  # noqa: C901
     immutable_artifact_urls = config.getboolean(
         "mirror", "immutable-artifact-urls", fallback=False
     )
-    if immutable_artifact_urls:
+    monotonic_project_metadata = config.getboolean(
+        "mirror", "monotonic-project-metadata", fallback=False
+    )
+    if monotonic_project_metadata:
+        # Includes the immutable artifact URL configuration checks.
+        validate_monotonic_config(config)
+    elif immutable_artifact_urls:
         validate_immutable_artifacts_config(config)
 
     api_method = config.get("mirror", "api-method", fallback="xmlrpc")
@@ -250,4 +258,5 @@ def validate_config_values(  # noqa: C901
         simple_format,
         api_method,
         immutable_artifact_urls,
+        monotonic_project_metadata,
     )

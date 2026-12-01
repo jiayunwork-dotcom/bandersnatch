@@ -464,6 +464,47 @@ If the configuration does not meet these requirements, or if `bandersnatch delet
 A repair downloads into a scratch file and only moves it into place once the digest matches. This keeps the old link intact while the repair is in flight and allows a concurrent `mirror`/`sync` to publish a new version at the same time without ever writing new content under an old link.
 ```
 
+### `monotonic-project-metadata`
+
+Keep a per-project watermark of the upstream metadata serial the mirror has published, so an older metadata document can never replace a newer one.
+
+:Type: boolean
+:Required: no
+:Default: false
+
+PyPI metadata is served through several caches, and an older JSON document can arrive after a newer one. When disabled (the default), behavior is unchanged: the last fetched metadata is mirrored.
+
+When enabled:
+
+- The mirror keeps a persistent watermark per normalized project name in `<mirror directory>/project-metadata.json`: the `last_serial` of the upstream JSON metadata that was last published, a digest of that exact metadata, and the digests of every public metadata file of that generation. The `mirror` subcommand and `sync PROJECT` point syncs share these watermarks; point syncs still do not advance the global `status` serial.
+- The serial is taken from the upstream JSON document *before* any filtering. Only non-negative integers are valid (booleans are not). A project whose metadata has a missing or invalid serial, a serial below the published watermark, or the same serial with different content is rejected: the project name and reason are printed and the command exits with code 1. Content is compared as a whole object, ignoring whitespace and key order; array order is significant.
+- Re-fetching the same serial with identical content is a success and leaves the already published files untouched.
+- A new generation is published only after its release files were downloaded and verified. The Simple HTML page, the Simple JSON page and the `web/json` and `web/pypi` project JSON are then switched together: before the switch these entry points serve the previous generation (or nothing, for a new project), after it they serve the new one. If a sync fails or is interrupted, the last fully published generation stays authoritative and the unpublished higher serial can simply be retried.
+- Concurrent syncs re-compare watermarks at the publish point, so a slow request can never overwrite a higher serial published meanwhile. One project still downloading does not stop other projects from publishing.
+
+Enabling this option requires a fresh, empty mirror directory and the following `[mirror]` settings:
+
+```ini
+[mirror]
+directory = /srv/monotonic-pypi
+immutable-artifact-urls = true
+json = true
+keep_index_versions = 0
+monotonic-project-metadata = true
+```
+
+(The `immutable-artifact-urls` requirements listed above apply as well.) If the configuration does not meet these requirements, Bandersnatch exits with code 2 and leaves the mirror contents untouched.
+
+#### Verifying published generations
+
+`bandersnatch verify --check-project-serials` checks the watermarks and all public project metadata against the ledger, per project and generation:
+
+- The check is read-only and never contacts PyPI, so it can run while a sync is still downloading; a normal generation switch is not mistaken for corruption.
+- Missing files, content that does not match the recorded generation, or public metadata without a publish record are reported with the project name and the command exits `1`; otherwise it exits `0`.
+- The option requires `monotonic-project-metadata = true` and cannot be combined with other verify options (`--delete`, `--dry-run`, `--json-update`); otherwise the command exits `2`.
+
+Mirrors running with the option switched off are unaffected.
+
 ### `keep_index_versions`
 
 Store previous versions of generated index files.
